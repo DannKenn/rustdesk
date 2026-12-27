@@ -193,7 +193,13 @@ fn get_or_create_service(
     // Ensure cleanup task is running
     ensure_cleanup_task();
 
-    service.lock().unwrap().reset_status(is_persistent);
+    {
+        let mut service = service.lock().unwrap();
+        service.reset_status(is_persistent);
+        // Still under the registry lock, which the idle cleanup holds from picking a service to
+        // removing it: the service handed out here is not idle any more.
+        service.update_activity();
+    }
 
     Ok(service)
 }
@@ -202,13 +208,17 @@ fn get_or_create_service(
 fn remove_service(service_id: &str) {
     let mut services = TERMINAL_SERVICES.lock().unwrap();
     if let Some(service) = services.remove(service_id) {
-        log::info!("Removed service: {}", service_id);
-        // Close all terminals in the service
-        let sessions = service.lock().unwrap().sessions.clone();
-        for (_, session) in sessions.iter() {
-            let mut session = session.lock().unwrap();
-            session.stop();
-        }
+        close_service(service_id, &service);
+    }
+}
+
+fn close_service(service_id: &str, service: &Mutex<PersistentTerminalService>) {
+    log::info!("Removed service: {}", service_id);
+    // Close all terminals in the service
+    let sessions = service.lock().unwrap().sessions.clone();
+    for (_, session) in sessions.iter() {
+        let mut session = session.lock().unwrap();
+        session.stop();
     }
 }
 
@@ -236,7 +246,7 @@ pub fn get_service(service_id: &str) -> Option<Arc<Mutex<PersistentTerminalServi
 
 /// Clean up inactive services
 pub fn cleanup_inactive_services() {
-    let services = TERMINAL_SERVICES.lock().unwrap();
+    let mut services = TERMINAL_SERVICES.lock().unwrap();
     let now = Instant::now();
     let mut to_remove = Vec::new();
 
@@ -261,10 +271,14 @@ pub fn cleanup_inactive_services() {
         }
     }
 
-    // Remove outside of iteration to avoid deadlock
+    // Taken out under the lock they were checked under, so no connection can get one in between.
+    let removed: Vec<_> = to_remove
+        .into_iter()
+        .filter_map(|id| services.remove(&id).map(|service| (id, service)))
+        .collect();
     drop(services);
-    for id in to_remove {
-        remove_service(&id);
+    for (id, service) in removed {
+        close_service(&id, &service);
     }
 }
 
@@ -2153,6 +2167,17 @@ mod tests {
         Mutex, OutputBuffer, OutputClaim, SessionState, SigwinchPhase, TerminalServiceProxy,
         TerminalSession, Utf8ChunkAccumulator, MAX_BUFFER_LINES,
     };
+
+    #[test]
+    fn handing_out_a_service_counts_as_activity() {
+        let id = "ts-handed-out".to_owned();
+        let service = get_or_create_service(id.clone(), true, false).unwrap();
+        let idle_since = service.lock().unwrap().last_activity;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        get_or_create_service(id.clone(), true, false).unwrap();
+        assert!(service.lock().unwrap().last_activity > idle_since);
+        remove_service(&id);
+    }
 
     #[test]
     fn queued_output_goes_to_the_newest_connection_only() {
